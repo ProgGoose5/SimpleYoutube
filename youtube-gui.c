@@ -230,34 +230,7 @@ cleanup:
 }
 
 /* ============================================================
- *  PLAYER  (480p por defecto)
- * ============================================================ */
-void player_watch(const char *url) {
-    const char *mpv_args[] = {
-        "mpv", "--no-terminal",
-        "--ytdl-format=bestvideo[height<=480]+bestaudio/best[height<=480]",
-        url, NULL
-    };
-    const char *vlc_args[] = { "vlc", url, NULL };
-    const char *xdg_args[] = { "xdg-open", url, NULL };
-    const char *open_args[] = { "open", url, NULL };
-
-    const char **cands[] = { mpv_args, vlc_args, xdg_args, open_args };
-
-    for (int i = 0; i < 4; i++) {
-        pid_t pid = fork();
-        if (pid == 0) {
-            execvp(cands[i][0], (char * const *)cands[i]);
-            _exit(127);
-        }
-        int st = 0;
-        waitpid(pid, &st, 0);
-        if (WIFEXITED(st) && WEXITSTATUS(st) != 127) return;
-    }
-}
-
-/* ============================================================
- *  GTK UI
+ *  GTK UI  (movido arriba para que player_watch vea g_app)
  * ============================================================ */
 typedef struct {
     GtkWidget *window;
@@ -272,6 +245,83 @@ static YtVideo       **g_videos = NULL;
 static int             g_count  = 0;
 static volatile int    g_generation = 0;
 
+/* ============================================================
+ *  PLAYER  (480p por defecto)
+ *  Oculta la GUI mientras mpv/vlc está activo y la vuelve a
+ *  mostrar al terminar, sin bloquear el hilo principal de GTK.
+ * ============================================================ */
+typedef struct {
+    GtkWidget *window;   /* ventana a mostrar al terminar */
+} PlayerWatchData;
+
+static void on_player_child_exit(GPid pid, gint status, gpointer user_data) {
+    PlayerWatchData *pwd = user_data;
+    g_spawn_close_pid(pid);
+
+    if (pwd->window) {
+        gtk_widget_show(pwd->window);
+        gtk_window_present(GTK_WINDOW(pwd->window));
+    }
+    g_free(pwd);
+    (void)status;
+}
+
+void player_watch(const char *url) {
+    /* Comandos candidatos, en orden de preferencia */
+    const char *mpv_args[]  = {
+        "mpv", "--no-terminal",
+        "--ytdl-format=bestvideo[height<=480]+bestaudio/best[height<=480]",
+        url, NULL
+    };
+    const char *vlc_args[]  = { "vlc", url, NULL };
+    const char *xdg_args[]  = { "xdg-open", url, NULL };
+    const char *open_args[] = { "open", url, NULL };
+
+    const char **cands[] = { mpv_args, vlc_args, xdg_args, open_args };
+
+    /* Buscar el primer programa que exista en el PATH */
+    int chosen = -1;
+    for (int i = 0; i < 4; i++) {
+        gchar *path = g_find_program_in_path(cands[i][0]);
+        if (path) { g_free(path); chosen = i; break; }
+    }
+    if (chosen < 0) {
+        fprintf(stderr, "player_watch: no se encontró mpv, vlc, xdg-open ni open\n");
+        return;
+    }
+
+    /* Ocultar la GUI mientras se reproduce (solo si es mpv o vlc) */
+    if (g_app.window && chosen <= 1)
+        gtk_widget_hide(g_app.window);
+
+    /* Lanzar el reproductor en segundo plano y vigilar su PID */
+    GError *err = NULL;
+    GPid pid = 0;
+    gboolean ok = g_spawn_async(NULL,                /* cwd */
+                                (gchar **)cands[chosen],
+                                NULL,                 /* env */
+                                G_SPAWN_DO_NOT_REAP_CHILD |
+                                G_SPAWN_SEARCH_PATH,
+                                NULL, NULL,           /* child_setup */
+                                &pid, &err);
+    if (!ok) {
+        fprintf(stderr, "player_watch: g_spawn_async falló: %s\n",
+                err ? err->message : "?");
+        if (err) g_error_free(err);
+        if (g_app.window)
+            gtk_widget_show(g_app.window);
+        return;
+    }
+
+    /* Vigilar cuándo termina el reproductor */
+    PlayerWatchData *pwd = g_new0(PlayerWatchData, 1);
+    pwd->window = g_app.window;
+    g_child_watch_add(pid, on_player_child_exit, pwd);
+}
+
+/* ============================================================
+ *  RESTO DE LA UI
+ * ============================================================ */
 static int             g_insert_idx    = 0;
 static guint           g_rows_timer    = 0;
 static guint           g_thumbs_timer  = 0;
